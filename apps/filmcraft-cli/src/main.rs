@@ -462,6 +462,21 @@ async fn cli_exec(a: &Args) {
     b.finish(a).await;
 }
 
+/// What to say about a script line that did not parse. One line is one whole JSON object, so a
+/// parse that runs off the end of the line says how long the line was: a generator that wraps or
+/// truncates long lines splits one object in two, and the error then names the wrap column (a
+/// 2034-character line cut there reads `EOF while parsing a value at line 1 column 2034`), which
+/// looks like a length limit. There is none.
+fn script_line_error(n: usize, line: &str, e: &serde_json::Error) -> String {
+    if e.is_eof() {
+        let len = line.chars().count();
+        return format!(
+            "line {n}: {e}; the line is {len} characters and the JSON ends unfinished, so one object is split or cut short — a script line must hold a whole object, however long"
+        );
+    }
+    format!("line {n}: {e}")
+}
+
 async fn cli_run(a: &Args) {
     let script = a.pos(1).unwrap_or_else(|| usage("run <script.jsonl | ->"));
     let text = if script == "-" {
@@ -473,7 +488,7 @@ async fn cli_run(a: &Args) {
     let mut b = Backend::open(a);
     let mut failed = 0;
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
-        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| usage(format!("line {}: {e}", n + 1)));
+        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| usage(script_line_error(n + 1, line, &e)));
         let id = v["id"].as_str().unwrap_or_else(|| usage(format!("line {}: missing \"id\"", n + 1)));
         match b.exec(id, v.get("params").cloned().unwrap_or(json!({}))).await {
             Ok(r) => outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r})),
@@ -769,6 +784,26 @@ fn set_custom_bounds(p: &mut Value, start: Option<&str>, end: Option<&str>) {
     }
     if let Some(s1) = end {
         p["endSeconds"] = parse_value(s1);
+    }
+}
+
+#[cfg(test)]
+mod script_line_tests {
+    /// A long line parses whatever its length; a line cut short says so, rather than only naming
+    /// the column, which reads like a limit at that length.
+    #[test]
+    fn a_cut_script_line_says_the_json_is_unfinished() {
+        let points: Vec<String> = (0..120).map(|i| format!("[{},-6.0]", i * 2_540_160_000i64)).collect();
+        let line = format!(r#"{{"id":"mixer.writeAutomation","params":{{"points":[{}]}}}}"#, points.join(","));
+        assert!(line.len() > 2034, "{} characters", line.len());
+        assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok(), "a long line is not the problem");
+        let cut = &line[..2034];
+        let e = serde_json::from_str::<serde_json::Value>(cut).unwrap_err();
+        let msg = super::script_line_error(1, cut, &e);
+        assert!(msg.contains("line 1:") && msg.contains("2034 characters") && msg.contains("unfinished"), "{msg}");
+        // a line that is simply not JSON keeps the plain message
+        let e = serde_json::from_str::<serde_json::Value>("hello").unwrap_err();
+        assert_eq!(super::script_line_error(3, "hello", &e), format!("line 3: {e}"));
     }
 }
 
