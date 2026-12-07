@@ -14,6 +14,32 @@ fn json_out(o: &Output) -> Value {
     serde_json::from_slice(&o.stdout).expect("JSON on stdout")
 }
 
+/// `--project` with a path that holds no file yet starts a project there, so a first run does not
+/// need `file.newProject` and `file.saveAs` of its own; `--save` writes it. A mistyped folder is
+/// still an error.
+#[test]
+fn project_option_starts_a_project_that_is_not_there_yet() {
+    let dir = std::env::temp_dir().join(format!("fc-cli-newproject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("first.fcproj");
+    let p = path.to_str().unwrap();
+    // it runs, says what it did, and leaves a project the commands can work on
+    let o = cli(&["--project", p, "--save", "exec", "file.newSequence", r#"{"name":"s","width":64,"height":36}"#]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no project at"), "it says so: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(path.exists(), "--save wrote the project");
+    // and opening it again is an ordinary open, with the sequence still in it
+    let again = cli(&["--project", p, "--compact", "inspect", "project"]);
+    let v = json_out(&again);
+    assert!(v.to_string().contains("\"s\""), "the sequence survived: {v}");
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("no project at"));
+    // a folder that does not exist is still refused, so a mistyped path is not a new empty project
+    let bad = dir.join("no-such-folder").join("x.fcproj");
+    assert!(!cli(&["--project", bad.to_str().unwrap(), "inspect", "project"]).status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn help_and_usage_errors() {
     let h = cli(&["help"]);
@@ -245,24 +271,30 @@ fn runs_that_do_not_save_in_place_ignore_the_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `--project` in a folder that is not there keeps the error opening gives, and leaves no lock
+/// file behind. A `--project` whose folder is there is started instead, and a run that saves it in
+/// place takes its lock first, so two runs starting the same project don't overwrite each other.
 #[test]
-fn a_missing_project_gets_no_lock_file_and_keeps_its_error() {
+fn a_project_in_a_folder_that_is_not_there_keeps_its_error_and_no_lock() {
     let (dir, _) = lock_test_project("missing");
-    let gone = dir.join("gone.fcproj").to_str().unwrap().to_string();
-    let plain = cli(&["--project", &gone, "inspect", "project"]);
+    let nowhere = dir.join("no-such-folder").join("gone.fcproj").to_str().unwrap().to_string();
+    let plain = cli(&["--project", &nowhere, "inspect", "project"]);
     assert_eq!(plain.status.code(), Some(1));
-    let other = dir.join("other.fcproj").to_str().unwrap().to_string();
-    // saving in place, saving elsewhere, or not saving: the error is the one opening gives
-    for save in [&["--save"][..], &["--save-as", gone.as_str()], &["--save-as", other.as_str()], &[]] {
-        let args = [&["--project", gone.as_str()][..], save, &["exec", "file.newBin", "name=copy-only"]].concat();
+    for save in [&["--save"][..], &["--save-as", nowhere.as_str()], &[]] {
+        let args = [&["--project", nowhere.as_str()][..], save, &["exec", "file.newBin", "name=copy-only"]].concat();
         let o = cli(&args);
         assert_eq!(o.status.code(), Some(1), "{save:?}");
         assert_eq!(String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&plain.stderr), "{save:?}");
     }
-    assert!(!dir.join(".gone.fcproj.lock").exists());
-    assert!(!dir.join("other.fcproj").exists());
+    assert!(!dir.join("no-such-folder").exists());
+    // a project started in a folder that is there takes its lock before anything opens it
+    let fresh = dir.join("fresh.fcproj").to_str().unwrap().to_string();
+    let o = cli(&["--project", &fresh, "--save", "exec", "file.newBin", "name=copy-only"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(dir.join(".fresh.fcproj.lock").exists(), "it was locked while it was written");
+    assert!(std::fs::read_to_string(&fresh).unwrap().contains("copy-only"));
     // --project with --bridge stays a usage error.
-    assert_eq!(cli(&["--bridge", "127.0.0.1:1", "--project", &gone, "--save", "exec", "file.newBin", "name=copy-only"]).status.code(), Some(2));
+    assert_eq!(cli(&["--bridge", "127.0.0.1:1", "--project", &fresh, "--save", "exec", "file.newBin", "name=copy-only"]).status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

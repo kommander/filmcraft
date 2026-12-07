@@ -22,9 +22,22 @@ fn lock_path(project: &Path) -> PathBuf {
     project.with_file_name(format!(".{}.lock", &name[..name.floor_char_boundary(MAX_NAME_BYTES)]))
 }
 
-/// Do two paths name one existing file?
+/// Do two paths name one file, whether or not it exists yet? A `--project` this run creates has
+/// no file to resolve, so the folder is resolved instead, which does exist, and the file name is
+/// compared in it.
 fn same_file(a: &str, b: &str) -> bool {
-    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    if a == b {
+        return true;
+    }
+    let resolved = |p: &str| -> Option<PathBuf> {
+        let p = Path::new(p);
+        if let Ok(x) = std::fs::canonicalize(p) {
+            return Some(x);
+        }
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(dir).ok()?.join(p.file_name()?))
+    };
+    matches!((resolved(a), resolved(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// The path this run saves over, when that is the file it opens. `--save-as` somewhere else replaces
@@ -33,17 +46,21 @@ fn same_file(a: &str, b: &str) -> bool {
 /// The lock goes by this path as written, not by where a symlink points. A save replaces the link
 /// itself, so resolving it would give the runs before and after that save different locks.
 ///
-/// A missing `--project` is an error here, before anything else, the same one `Backend::open` would
-/// give. If the run went on, another one could create the project before `Backend::open` reads it,
-/// and this run would edit and save it with no lock. Checking first also means the paths compared
-/// below exist, so `canonicalize` tells exactly whether they are one file, however they are spelt.
-/// A project that exists but isn't a file gets no lock file beside it, and opening it reports why.
+/// A `--project` in a folder that does not exist is an error here, before anything else, the same
+/// one `Backend::open` would give: no lock can be put beside it, and nothing can create it.
+///
+/// A `--project` whose folder is there but whose file is not is one this run starts
+/// ([`crate::new_project_path`]), and it takes the lock before `Backend::open` looks: a second run
+/// then waits here and goes on to open what the first one saved, instead of starting another
+/// project over it. A project that exists but isn't a file gets no lock file beside it, and opening
+/// it reports why.
 fn saved_in_place(a: &Args) -> Result<Option<&Path>, String> {
     // `--bridge` with `--project` is a usage error, which `Backend::open` reports
     let Some(project) = a.opt("--project").filter(|_| a.opt("--bridge").is_none()) else { return Ok(None) };
     match Path::new(project).metadata() {
         Ok(meta) if meta.is_file() => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{project}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::new_project_path(project).is_none() => return Err(format!("{project}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Ok(None),
     }
     match a.opt("--save-as") {
@@ -94,10 +111,11 @@ mod tests {
     }
 
     /// The moment between this check and `Backend::open` can't be hit on demand, so this pins the
-    /// decision that closes it: a run never goes on to open a project that wasn't there, however
-    /// its paths are spelt and whatever it saves.
+    /// decisions that close it: a run never goes on to open a project whose folder isn't there, and
+    /// a run that starts a project takes its lock first, however its paths are spelt, so a second
+    /// run opens what it saved rather than starting another one over it.
     #[test]
-    fn a_missing_project_stops_the_run_before_anything_opens_it() {
+    fn a_project_that_is_not_there_is_refused_or_locked_before_anything_opens_it() {
         let name = format!("fc-cli-gone-{}.fcproj", std::process::id());
         let gone = std::env::temp_dir().join(&name);
         let gone = gone.to_str().unwrap();
@@ -110,17 +128,27 @@ mod tests {
         let in_new_dir = in_new_dir.to_str().unwrap();
         let in_new_dir_alias = new_dir.join(".").join("p.fcproj");
         let in_new_dir_alias = in_new_dir_alias.to_str().unwrap();
+        // a folder that is not there: still refused, before anything opens or creates
+        for list in [
+            &["--project", in_new_dir, "--save", "exec"][..],
+            &["--project", in_new_dir, "--save-as", in_new_dir_alias, "exec"],
+            &["--project", in_new_dir, "exec"],
+        ] {
+            let error = saved_in_place(&args(list)).unwrap_err();
+            assert!(error.starts_with(list[1]), "{list:?}: {error}");
+        }
+        // a project this run starts and saves in place: locked first, however the two paths are spelt
         for list in [
             &["--project", gone, "--save", "exec"][..],
             &["--project", gone, "--save-as", gone, "exec"],
             &["--project", gone, "--save-as", alias, "exec"],
             &["--project", &name, "--save-as", &dotted, "exec"],
-            &["--project", in_new_dir, "--save-as", in_new_dir_alias, "exec"],
-            &["--project", gone, "--save-as", "other.fcproj", "exec"],
-            &["--project", gone, "exec"],
         ] {
-            let error = saved_in_place(&args(list)).unwrap_err();
-            assert!(error.starts_with(list[1]), "{list:?}: {error}");
+            assert!(saved_in_place(&args(list)).unwrap().is_some(), "{list:?} saves in place, so it takes the lock");
+        }
+        // saved somewhere else, or not saved at all: that file is replaced whatever it held, so no lock
+        for list in [&["--project", gone, "--save-as", "other.fcproj", "exec"][..], &["--project", gone, "exec"]] {
+            assert_eq!(saved_in_place(&args(list)), Ok(None), "{list:?}");
         }
         // --project with --bridge is a usage error, which `Backend::open` reports
         assert_eq!(saved_in_place(&args(&["--bridge", "127.0.0.1:1", "--project", gone, "--save", "exec"])), Ok(None));

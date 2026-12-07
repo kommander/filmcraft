@@ -110,7 +110,8 @@ SUBCOMMANDS
   --version                     print the version
 
 OPTIONS
-  --project <p.fcproj>          open this project first (headless)
+  --project <p.fcproj>          open this project first (headless); with nothing at that path yet,
+                                start a project named after the file, which --save writes there
   --demo                        open the built-in demo project (headless)
   --save                        save the project back to --project when done; runs saving one
                                 project take turns, so each edits what the last one saved
@@ -170,6 +171,24 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+/// The project name for a `--project` path that holds no file yet: the file's own name, so the
+/// path can be the one a run writes for the first time instead of needing `file.newProject` and
+/// `file.saveAs` in the script before anything else can happen. `None` means open the file that is
+/// there, and a path whose folder does not exist is left to `file.open` to refuse, so a mistyped
+/// folder is still an error rather than a new empty project.
+fn new_project_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.exists() {
+        return None;
+    }
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if !dir.is_dir() {
+        return None;
+    }
+    let stem = p.file_stem()?.to_str()?.trim();
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 /// Where commands go: an in-process session, or the desktop app's control channel.
 enum Backend {
     Local(Box<Session>),
@@ -190,8 +209,19 @@ impl Backend {
             s.export_presets.set_dir(&dir);
         }
         if let Some(p) = a.opt("--project") {
-            if let Err(e) = s.execute("file.open", json!({"path": p})) {
-                fail(e);
+            match new_project_path(p) {
+                // nothing there yet: start a project named after the file, which --save writes there
+                Some(name) => {
+                    diag(format_args!("filmcraft-cli: no project at {p}; starting a new one (--save or --save-as writes it)"));
+                    if let Err(e) = s.execute("file.newProject", json!({"name": name})) {
+                        fail(e);
+                    }
+                }
+                None => {
+                    if let Err(e) = s.execute("file.open", json!({"path": p})) {
+                        fail(e);
+                    }
+                }
             }
         } else if a.flag("--demo") {
             let _ = s.execute("file.openDemoProject", json!({}));
