@@ -106,6 +106,9 @@ impl AudioEffect for Compressor {
     fn transfer_db(&self, band: usize, input_db: f32) -> Option<f32> {
         (band == 0).then(|| self.curve(input_db) + self.pv.v("makeup"))
     }
+    fn gain_reduction_db(&self) -> Option<f32> {
+        Some(self.gr_meter)
+    }
     fn reset(&mut self) {
         self.makeup.snap();
         self.ms = 0.0;
@@ -335,6 +338,9 @@ impl AudioEffect for Limiter {
     param_plumbing!("limiter");
     fn latency(&self) -> usize {
         self.look + self.det_delay
+    }
+    fn gain_reduction_db(&self) -> Option<f32> {
+        Some(self.gr_meter)
     }
     fn reset(&mut self) {
         self.in_gain.snap();

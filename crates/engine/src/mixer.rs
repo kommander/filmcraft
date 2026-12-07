@@ -1229,6 +1229,80 @@ struct CommandDefinition {
     journal: bool,
 }
 
+/// `mixer.gainReduction`: how much gain the dynamics inserts of each strip take off over a range,
+/// the readout a mix is checked against a limiting budget with. The range is mixed in hops, and
+/// each hop reports the most each insert took off anywhere in it, so a short moment of limiting
+/// between two samples is not missed. Reading it costs a render of the range's sound.
+fn gain_reduction(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mixer.gainReduction";
+    let only = match p.get("strip").or_else(|| p.get("track")) {
+        Some(_) => Some(strip_p(s, p, cmd)?),
+        None => None,
+    };
+    let seq = active_seq(s)?;
+    let sr = filmcraft_render::audio::bounded_sample_rate(seq.settings.sample_rate);
+    let start = time_p(s, p, "start").unwrap_or(Tick::ZERO).max(Tick::ZERO);
+    let end = time_p(s, p, "end").unwrap_or_else(|| seq.duration()).max(start + Tick(1));
+    let hop_s = f64_p(p, "hopSeconds").unwrap_or(0.1).clamp(0.005, 10.0);
+    let hop = ((hop_s * f64::from(sr)).round() as i64).max(1);
+    let (a0, a1) = (start.to_units_floor(sr as i64), end.to_units_floor(sr as i64));
+    let hops = (a1 - a0).div_euclid(hop) + i64::from((a1 - a0).rem_euclid(hop) != 0);
+    if hops > 100_000 {
+        return Err(bad(cmd, "that range needs more than 100 000 hops; raise `hopSeconds` or shorten it"));
+    }
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
+    let live = filmcraft_render::mixer::LiveMix::new();
+    // strip id → slot → (worst dB, series)
+    let mut found: Vec<(TrackId, usize, f32, Vec<Value>)> = Vec::new();
+    let mut pos = a0;
+    while pos < a1 {
+        let n = (a1 - pos).min(hop) as usize;
+        let _ = filmcraft_render::mixer::mix_graph(&s.project, seq, pos, n, &provider, Some(&live));
+        let at = Tick::from_units(pos, sr as i64);
+        for (id, inserts) in live.take_gain_reduction() {
+            if only.is_some_and(|o| o != id) {
+                continue;
+            }
+            for (slot, db) in inserts {
+                match found.iter_mut().find(|(i, sl, _, _)| *i == id && *sl == slot) {
+                    Some((_, _, worst, series)) => {
+                        *worst = worst.min(db);
+                        series.push(json!([at.0, db]));
+                    }
+                    None => found.push((id, slot, db, vec![json!([at.0, db])])),
+                }
+            }
+        }
+        pos += n as i64;
+    }
+    let mut strips: Vec<Value> = Vec::new();
+    for id in seq.strip_ids() {
+        let mine: Vec<&(TrackId, usize, f32, Vec<Value>)> = found.iter().filter(|(i, ..)| *i == id).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let tr = seq.strip(id);
+        strips.push(json!({
+            "strip": strip_label(seq, id),
+            "name": tr.as_ref().map(|t| t.name.clone()),
+            "inserts": mine.iter().map(|(_, slot, worst, series)| json!({
+                "slot": slot,
+                "effect": tr.as_ref().and_then(|t| t.effects.get(*slot)).map(|e| e.effect.clone()),
+                "maxReductionDb": worst,
+                "series": series,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let worst = found.iter().map(|(_, _, w, _)| *w).fold(0.0f32, f32::min);
+    Ok(json!({
+        "sampleRate": sr,
+        "hopSeconds": f64::from(hop as u32) / f64::from(sr),
+        "range": {"start": start.0, "duration": (end - start).0, "seconds": (end - start).seconds()},
+        "maxReductionDb": worst,
+        "strips": strips,
+    }))
+}
+
 fn spec(definition: CommandDefinition) -> CommandSpec {
     let CommandDefinition { id, label, menu, shortcut, params, enabled, run, journal } = definition;
     CommandSpec { id, label, menu, shortcut, params, enabled, run, journal, named: crate::commands::NamedKeys::NONE }
@@ -1244,6 +1318,16 @@ pub fn commands() -> Vec<CommandSpec> {
             params: r#"{"time":ticks?}"#,
             enabled: always,
             run: inspect,
+            journal: false,
+        }),
+        spec(CommandDefinition {
+            id: "mixer.gainReduction",
+            label: "Mixer Gain Reduction",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"strip":"A1"|"S1"|"Mix"|id?,"start":ticks|{"frame"|"seconds"|"timecode"}?,"end":…?,"hopSeconds":f64?}"#,
+            enabled: has_seq,
+            run: gain_reduction,
             journal: false,
         }),
         spec(CommandDefinition {

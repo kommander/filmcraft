@@ -85,6 +85,8 @@ pub struct LiveMix {
     overrides: Mutex<HashMap<(TrackId, String), Override>>,
     active: AtomicBool,
     meters: Mutex<HashMap<TrackId, Vec<f32>>>,
+    /// Per strip, `(slot, dB)` for each insert that takes gain off, over the mixed requests.
+    reduction: Mutex<HashMap<TrackId, Vec<(usize, f32)>>>,
     /// Peak levels of the recording input (voice-over), per input channel.
     input_meter: Mutex<Vec<f32>>,
     project: Mutex<Option<Arc<Project>>>,
@@ -137,6 +139,24 @@ impl LiveMix {
     /// since the last call; [`MASTER`] is the Mix.
     pub fn take_meters(&self) -> HashMap<TrackId, Vec<f32>> {
         std::mem::take(&mut *lock(&self.meters))
+    }
+    /// Per strip, `(slot, dB)` for each insert that took gain off over the requests mixed since
+    /// the last call: the most it took off anywhere in them, at most 0. An insert that takes none
+    /// off (an EQ, a reverb) is not listed; a limiter that happened not to limit reads 0.
+    pub fn take_gain_reduction(&self) -> HashMap<TrackId, Vec<(usize, f32)>> {
+        std::mem::take(&mut *lock(&self.reduction))
+    }
+    fn post_gain_reduction(&self, m: &[(TrackId, Vec<(usize, f32)>)]) {
+        let mut g = lock(&self.reduction);
+        for (id, v) in m {
+            let have = g.entry(*id).or_default();
+            for (slot, db) in v {
+                match have.iter_mut().find(|(s, _)| s == slot) {
+                    Some((_, worst)) => *worst = worst.min(*db),
+                    None => have.push((*slot, *db)),
+                }
+            }
+        }
     }
     fn post_meters(&self, m: &[(TrackId, Vec<f32>)]) {
         let mut g = lock(&self.meters);
@@ -656,9 +676,9 @@ fn convert_width(buf: &Bus, layout: Layout, to: usize) -> Bus {
 
 /// Run `chain` over `buf` (input-time samples from `x0`) with parameters at content time
 /// `x - lat` updated on the absolute [`PARAM_BLOCK`] grid.
-fn run_inserts(chain: &mut [Box<dyn AudioEffect>], ins: &[Insert], buf: &mut Bus, x0: i64, lat: usize, sr: u32) {
+fn run_inserts(chain: &mut [Box<dyn AudioEffect>], ins: &[Insert], buf: &mut Bus, x0: i64, lat: usize, sr: u32) -> Vec<(usize, f32)> {
     if chain.is_empty() {
-        return;
+        return Vec::new();
     }
     let n = buf[0].len();
     // Reapply constant settings once per request (so live edits are picked up), not at every
@@ -669,6 +689,7 @@ fn run_inserts(chain: &mut [Box<dyn AudioEffect>], ins: &[Insert], buf: &mut Bus
             !matches!(e.effect.effect.as_str(), "parametric_eq" | "dynamics" | "studio_reverb") || e.effect.params.values().any(|p| !p.keyframes.is_empty())
         })
         .collect();
+    let mut reduction: Vec<Option<f32>> = vec![None; chain.len()];
     let mut i = 0usize;
     while i < n {
         let pos = x0 + i as i64;
@@ -681,11 +702,16 @@ fn run_inserts(chain: &mut [Box<dyn AudioEffect>], ins: &[Insert], buf: &mut Bus
             }
         }
         let mut ch: Vec<&mut [f32]> = buf.iter_mut().map(|c| &mut c[i..end]).collect();
-        for d in chain.iter_mut() {
+        for (d, gr) in chain.iter_mut().zip(&mut reduction) {
             d.process(&mut ch);
+            // the most this insert took off anywhere in the request, not only at its last sample
+            if let Some(now) = d.gain_reduction_db() {
+                *gr = Some(gr.map_or(now, |worst: f32| worst.min(now)));
+            }
         }
         i = end;
     }
+    reduction.iter().zip(ins).filter_map(|(gr, e)| gr.map(|db| (e.slot, db))).collect()
 }
 
 /// Multiply by a per-sample (or constant) gain pair.
@@ -733,6 +759,9 @@ struct StripOut {
     /// (route index in the plan, delayed signal at the target's width)
     routes: Vec<(usize, Bus)>,
     meter: Vec<f32>,
+    /// `(slot, dB)` for each insert that takes gain off, as much as it took off anywhere in the
+    /// request (at most 0).
+    reduction: Vec<(usize, f32)>,
     /// Final signal (Mix only).
     out: Option<Bus>,
 }
@@ -808,7 +837,7 @@ fn run_strip(plan: &Plan, si: usize, st: &mut StripState, mut buf: Bus, run: Str
         }
     }
     let lat_a = st.in_lat;
-    run_inserts(&mut st.pre, &s.pre, &mut buf, x0, lat_a, sr);
+    let mut reduction = run_inserts(&mut st.pre, &s.pre, &mut buf, x0, lat_a, sr);
     let lat_b = st.in_lat + st.lat_pre;
     let c_b = x0 - lat_b as i64;
     let send = |tap: Tap, buf: &Bus, c0: i64, scratch: &mut [f32], st: &mut StripState, outs: &mut Vec<(usize, Bus)>| {
@@ -849,12 +878,12 @@ fn run_strip(plan: &Plan, si: usize, st: &mut StripState, mut buf: Bus, run: Str
     let g = vol.fill(c_b, sr, &mut scratch, db_gain);
     apply_gain(&mut buf, g, &scratch);
     let meter: Vec<f32> = buf.iter().map(|c| c[skip.min(n)..].iter().fold(0f32, |a, x| a.max(x.abs()))).collect();
-    run_inserts(&mut st.post, &s.post, &mut buf, x0, lat_b, sr);
+    reduction.extend(run_inserts(&mut st.post, &s.post, &mut buf, x0, lat_b, sr));
     let lat_c = lat_b + st.lat_post;
     let c_c = x0 - lat_c as i64;
     send(Tap::Post, &buf, c_c, &mut scratch, st, &mut outs);
     if s.kind == Kind::Master {
-        return StripOut { routes: outs, meter, out: Some(buf) };
+        return StripOut { routes: outs, meter, reduction, out: Some(buf) };
     }
     let out_w = my_routes.iter().find(|(_, r)| r.tap == Tap::Out).map(|(_, r)| plan.strips[r.target].width).unwrap_or(2);
     if out_w == 6 {
@@ -867,7 +896,7 @@ fn run_strip(plan: &Plan, si: usize, st: &mut StripState, mut buf: Bus, run: Str
         apply_pan(&mut buf, &pan, c_c, sr, if mono { pan_law_mono } else { balance }, &mut scratch);
     }
     send(Tap::Out, &buf, c_c, &mut scratch, st, &mut outs);
-    StripOut { routes: outs, meter, out: None }
+    StripOut { routes: outs, meter, reduction, out: None }
 }
 
 /// Mix `frames` samples of the sequence starting at sample `start` through the mixer graph, at the
@@ -952,22 +981,27 @@ pub(crate) fn mix_graph_at(
             Some(run_strip(&plan, si, ss, input, StripRun { x0, skip, sr, ovs: &ovs }))
         })
         .collect();
-    let deliver = |o: StripOut, si: usize, bus: &mut Vec<Option<Bus>>, meters: &mut Vec<(TrackId, Vec<f32>)>| {
-        meters.push((plan.strips[si].track.id, o.meter));
-        for (ri, sig) in o.routes {
-            let t = plan.routes[ri].target;
-            let b = bus[t].get_or_insert_with(|| silent(plan.strips[t].width, total));
-            for (bc, sc) in b.iter_mut().zip(&sig) {
-                for (d, s) in bc.iter_mut().zip(sc) {
-                    *d += *s;
+    let mut reduction: Vec<(TrackId, Vec<(usize, f32)>)> = Vec::new();
+    let deliver =
+        |o: StripOut, si: usize, bus: &mut Vec<Option<Bus>>, meters: &mut Vec<(TrackId, Vec<f32>)>, reduction: &mut Vec<(TrackId, Vec<(usize, f32)>)>| {
+            meters.push((plan.strips[si].track.id, o.meter));
+            if !o.reduction.is_empty() {
+                reduction.push((plan.strips[si].track.id, o.reduction));
+            }
+            for (ri, sig) in o.routes {
+                let t = plan.routes[ri].target;
+                let b = bus[t].get_or_insert_with(|| silent(plan.strips[t].width, total));
+                for (bc, sc) in b.iter_mut().zip(&sig) {
+                    for (d, s) in bc.iter_mut().zip(sc) {
+                        *d += *s;
+                    }
                 }
             }
-        }
-        o.out
-    };
+            o.out
+        };
     for (si, o) in track_outs.into_iter().enumerate() {
         if let Some(o) = o {
-            deliver(o, si, &mut bus, &mut meters);
+            deliver(o, si, &mut bus, &mut meters, &mut reduction);
         }
     }
     // submixes in order, then the Mix
@@ -981,7 +1015,7 @@ pub(crate) fn mix_graph_at(
         }
         let input = bus[si].take().unwrap_or_else(|| silent(s.width, total));
         let o = run_strip(&plan, si, ss, input, StripRun { x0, skip, sr, ovs: &ovs });
-        if let Some(fin) = deliver(o, si, &mut bus, &mut meters) {
+        if let Some(fin) = deliver(o, si, &mut bus, &mut meters, &mut reduction) {
             out = fin;
         }
     }
@@ -999,6 +1033,7 @@ pub(crate) fn mix_graph_at(
     }
     if let Some(l) = live {
         l.post_meters(&meters);
+        l.post_gain_reduction(&reduction);
     }
     AudioBuffer { sample_rate: sr, channels: out.into_iter().map(|c| c[skip..].to_vec()).collect() }
 }

@@ -150,6 +150,12 @@ pub trait AudioEffect: Send {
     fn transfer_db(&self, _band: usize, _input_db: f32) -> Option<f32> {
         None
     }
+    /// How much gain the effect is taking off right now (dB, at most 0), for a gain-reduction
+    /// readout. `None` for an effect that takes none off, which is not the same as an effect that
+    /// could and currently is not: that reads `Some(0.0)`.
+    fn gain_reduction_db(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Parameter value storage shared by the effect implementations.

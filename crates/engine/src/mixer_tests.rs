@@ -28,10 +28,53 @@ fn set_mode(s: &mut Session, strip: &str, mode: &str) {
     s.execute("mixer.setStrip", json!({"strip": strip, "mode": mode})).unwrap();
 }
 
+/// The gain-reduction readout: a limiter driven into its ceiling reports how much it takes off,
+/// as a maximum and over time, so a mix can be checked against a limiting budget. There was no
+/// readout at all: `hard_limiter` limited and nothing could say by how much.
+#[test]
+fn the_limiter_reports_how_much_gain_it_takes_off() {
+    let mut s = demo();
+    let range = json!({"startSeconds": 0.0, "endSeconds": 2.0, "hopSeconds": 0.1});
+    let read = |s: &mut Session, extra: Value| {
+        let mut params = range.clone();
+        let (Value::Object(o), Value::Object(e)) = (&mut params, extra) else { unreachable!() };
+        o.extend(e);
+        s.execute("mixer.gainReduction", params).unwrap()
+    };
+    // no dynamics inserts: nothing to report, and no gain taken off
+    let none = read(&mut s, json!({}));
+    assert_eq!(none["strips"], json!([]), "{none}");
+    assert_eq!(none["maxReductionDb"].as_f64(), Some(0.0));
+    // a limiter on the Mix with its ceiling under the programme: it reports what it takes off
+    s.execute("mixer.addInsert", json!({"strip": "Mix", "effect": "hard_limiter"})).unwrap();
+    s.execute("mixer.setInsert", json!({"strip": "Mix", "slot": 0, "params": {"max": -30.0, "boost": 0.0}})).unwrap();
+    let hard = read(&mut s, json!({}));
+    let strip = &hard["strips"][0];
+    assert_eq!(strip["strip"], "Mix", "{hard}");
+    assert_eq!(strip["inserts"][0]["effect"], "hard_limiter");
+    let deep = strip["inserts"][0]["maxReductionDb"].as_f64().unwrap();
+    let series = strip["inserts"][0]["series"].as_array().unwrap();
+    println!("ceiling -30 dBFS: {deep:.2} dB of gain reduction over {} hops", series.len());
+    assert!(deep < -3.0, "a -30 dBFS ceiling must take real gain off, read {deep} dB");
+    assert_eq!(hard["maxReductionDb"].as_f64(), Some(deep), "the worst of every insert");
+    assert_eq!(series.len(), 20, "one reading per 0.1 s hop of the 2 s range");
+    assert!(series.iter().all(|x| x[1].as_f64().is_some_and(|v| v <= 0.0)), "gain reduction is never positive");
+    assert!(series.iter().any(|x| x[1].as_f64().unwrap() <= deep + 0.01), "the maximum is one of the readings");
+    // a ceiling above the programme takes less off than one below it
+    s.execute("mixer.setInsert", json!({"strip": "Mix", "slot": 0, "params": {"max": 0.0}})).unwrap();
+    let easy = read(&mut s, json!({}))["maxReductionDb"].as_f64().unwrap();
+    println!("ceiling 0 dBFS: {easy:.2} dB");
+    assert!(easy > deep, "a higher ceiling takes less off: {easy} dB against {deep} dB");
+    // one strip can be asked for on its own, and a strip with no inserts reports nothing
+    assert_eq!(read(&mut s, json!({"strip": "A1"}))["strips"], json!([]));
+    assert_eq!(read(&mut s, json!({"strip": "Mix"}))["strips"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn every_mixer_command_is_registered_with_a_label() {
     for id in [
         "mixer.inspect",
+        "mixer.gainReduction",
         "mixer.setStrip",
         "mixer.setValue",
         "mixer.touch",
