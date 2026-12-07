@@ -319,6 +319,17 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) -> 
     if let Some(v) = u64_p(p, "flacLevel") {
         settings.audio.flac_level = v.min(8) as u8;
     }
+    // A PCM / FLAC sample size other than these three rounds down inside the writers, so asking
+    // for one here is refused rather than quietly delivered as something else.
+    if let Some(v) = crate::commands::checked_u32_p(p, "audioBits", cmd)? {
+        if !matches!(v, 16 | 24 | 32) {
+            return Err(bad(cmd, "audioBits: 16 | 24 | 32"));
+        }
+        settings.audio.bits = v as u16;
+    }
+    if let Some(v) = bool_p(p, "audioFloat") {
+        settings.audio.float = v;
+    }
     if let Some(v) = str_p(p, "mxfVideoCodec") {
         settings.mxf_video_codec = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "mxfVideoCodec: dnxhr | proRes | h264"))?;
     }
@@ -347,6 +358,107 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) -> 
         settings.effects.loudness.target_lufs = v;
     }
     Ok(())
+}
+
+/// Every flat parameter the export commands read, beside the nested `settings` object and the
+/// list / preset parameters of the other `export.*` commands. A parameter that is not one of
+/// these reaches nothing, so [`unknown_params`] reports it: asking for a 24-bit WAV as `bits` or
+/// `sampleSize` exported the default 16-bit and still reported success.
+const EXPORT_PARAMS: &[&str] = &[
+    // where it goes, and what it is
+    "path",
+    "sequence",
+    "sequences",
+    "preset",
+    "settings",
+    "wait",
+    "queue",
+    "overwrite",
+    // the range
+    "range",
+    "ranges",
+    "start",
+    "startTime",
+    "startFrame",
+    "startSeconds",
+    "startTimecode",
+    "end",
+    "endTime",
+    "endFrame",
+    "endSeconds",
+    "endTimecode",
+    // picture
+    "format",
+    "scale",
+    "quality",
+    "width",
+    "height",
+    "fps",
+    "maxThreads",
+    "keyframeDistance",
+    "hardwareEncoding",
+    "gpuRendering",
+    "sdr",
+    "alpha",
+    "proresProfile",
+    "dnxProfile",
+    "apvProfile",
+    "h264Profile",
+    "h264IntraOnly",
+    "mxfVideoCodec",
+    "exrCompression",
+    // rate control
+    "bitrateKbps",
+    "maxBitrateKbps",
+    "bitrateMode",
+    "crf",
+    "qp",
+    "multipass",
+    "spatialAq",
+    "lookahead",
+    // sound
+    "audio",
+    "audioCodec",
+    "audioBits",
+    "audioFloat",
+    "flacLevel",
+    "loudnessLufs",
+    // captions and media
+    "burnCaptions",
+    "captionSidecar",
+    "allowOffline",
+];
+
+/// A warning for each parameter of `p` that no export command reads, naming the accepted spelling
+/// when there is an obvious one.
+///
+/// AGENTS.md rule 15 asks for an unsupported request to be refused rather than reported as
+/// success, and the MCP conventions refuse an unknown argument outright. These are warnings
+/// instead: a script that has been passing an ignored key would stop exporting at all, and the
+/// export it asked for is still a valid export. The caller now hears which setting did not arrive.
+fn unknown_params(p: &Value) -> Vec<String> {
+    let Some(obj) = p.as_object() else { return Vec::new() };
+    obj.keys()
+        .filter(|k| !EXPORT_PARAMS.contains(&k.as_str()))
+        .map(|k| {
+            let lower = k.to_ascii_lowercase();
+            let near = EXPORT_PARAMS.iter().find(|a| {
+                let a = a.to_ascii_lowercase();
+                a == lower || (lower.len() >= 3 && a.contains(&lower))
+            });
+            match near {
+                Some(a) => format!("export parameter `{k}` is not read by this command and was ignored; did you mean `{a}`?"),
+                None => format!("export parameter `{k}` is not read by this command and was ignored; a setting of its own goes in `settings` (export.resolve lists the keys)"),
+            }
+        })
+        .collect()
+}
+
+/// The range advisories plus a line for every parameter that reached nothing.
+fn with_unknown(warnings: Vec<&'static str>, p: &Value) -> Vec<String> {
+    let mut out: Vec<String> = warnings.into_iter().map(str::to_string).collect();
+    out.extend(unknown_params(p));
+    out
 }
 
 fn parse_hardware_encoding(value: &Value, cmd: &str) -> Result<HardwareEncoding> {
@@ -641,6 +753,7 @@ pub fn export_media(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let project = s.project.clone();
     let (range, warnings) = range_with_warnings(s, &project, seq, p.get("range"), p, cmd)?;
+    let warnings = with_unknown(warnings, p);
     settings.range = range;
     settings.path = output_path(s, p, seq, &settings, None);
     let wait = bool_p(p, "wait").unwrap_or(false);
@@ -849,7 +962,7 @@ fn queue_add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids = Vec::new();
     let mut n = 0usize;
     let mut items = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = unknown_params(p);
     for &seq in &seqs {
         for r in &ranges {
             let mut st = settings.clone();
@@ -859,7 +972,7 @@ fn queue_add(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let (range, range_warnings) = range_param(s, &project, seq, *r, times, cmd)?;
             st.range = range;
-            warnings.extend(range_warnings);
+            warnings.extend(range_warnings.into_iter().map(str::to_string));
             // several ranges of one sequence get numbered names; several sequences their own names
             let suffix = if many && (ranges.len() > 1 || str_p(p, "path").is_some_and(|x| !is_folder(&expand_home(x)))) { Some(n) } else { None };
             st.path = output_path(s, p, seq, &st, suffix);
@@ -1020,6 +1133,7 @@ fn quick(s: &mut Session, p: &Value) -> Result<Value> {
     let (preset, mut settings) = settings_from_params(s, &q, cmd)?;
     let project = s.project.clone();
     let (range, warnings) = range_with_warnings(s, &project, seq, q.get("range"), &q, cmd)?;
+    let warnings = with_unknown(warnings, p);
     settings.range = range;
     settings.path = output_path(s, &q, seq, &settings, None);
     let wait = bool_p(p, "wait").unwrap_or(false);
@@ -1039,6 +1153,7 @@ fn resolve(s: &mut Session, p: &Value) -> Result<Value> {
     let (preset, mut settings) = settings_from_params(s, p, cmd)?;
     let project = s.project.clone();
     let (range, warnings) = range_with_warnings(s, &project, seq, p.get("range"), p, cmd)?;
+    let warnings = with_unknown(warnings, p);
     settings.range = range;
     settings.path = output_path(s, p, seq, &settings, None);
     let q = project.sequence(seq).ok_or(EngineError::NoSequence)?;

@@ -9,6 +9,60 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+/// A sample size asked for as a flat parameter reaches the writer, and a parameter the command
+/// does not read is reported instead of being dropped. `file.exportMedia` read the sample size
+/// only inside the nested `settings`, and ignored every unrecognised flat parameter in silence:
+/// a 24-bit WAV asked for as `audioBits` (or `bits`, or `sampleSize`) reported success and wrote
+/// a 16-bit file.
+#[test]
+fn a_sample_size_asked_for_flatly_arrives_or_is_reported() {
+    let mut s = demo();
+    let dir = Scratch::new("audio-bits");
+    let range = json!({"range": "custom", "startSeconds": 0, "endSeconds": 0.25});
+    let export = |s: &mut Session, extra: Value| {
+        let mut params = range.clone();
+        let (Value::Object(o), Value::Object(e)) = (&mut params, extra) else { unreachable!() };
+        o.extend(e);
+        s.execute("file.exportMedia", params).unwrap()
+    };
+    // the flat parameter arrives: the written WAV is 24-bit
+    let path = dir.path("flat.wav");
+    let r = export(&mut s, json!({"path": path.clone(), "format": "wav", "audioBits": 24, "wait": true}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert_eq!(bits_of_wav(&path), 24, "audioBits: 24 must write a 24-bit WAV");
+    // and so does the nested form it always had
+    let nested = dir.path("nested.wav");
+    export(&mut s, json!({"path": nested.clone(), "format": "wav", "settings": {"audio": {"bits": 24}}, "wait": true}));
+    assert_eq!(bits_of_wav(&nested), 24);
+    // a sample size the writers cannot deliver is refused, not rounded
+    assert!(s.execute("file.exportMedia", json!({"path": dir.path("x.wav"), "format": "wav", "audioBits": 20})).is_err());
+    // a parameter no export command reads is named in the warnings, and the export still runs
+    for key in ["bits", "sampleSize", "bitDepth"] {
+        let out = dir.path(&format!("{key}.wav"));
+        let r = export(&mut s, json!({"path": out.clone(), "format": "wav", key: 24, "wait": true}));
+        let w = r["warnings"].as_array().unwrap();
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|x| x.contains(key))), "{key} must be reported: {r}");
+        assert!(Path::new(&out).exists(), "{key}: the export still runs");
+    }
+    // the parameters the command does read stay silent
+    let r = export(&mut s, json!({"path": dir.path("quiet.wav"), "format": "wav", "audioCodec": "pcm", "scale": 0.5, "audio": true, "wait": true}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+}
+
+/// Bits per sample from a WAV `fmt ` chunk.
+fn bits_of_wav(path: &str) -> u16 {
+    let b = std::fs::read(path).unwrap();
+    let mut i = 12;
+    while i + 8 <= b.len() {
+        let size = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
+        if &b[i..i + 4] == b"fmt " && i + 24 <= b.len() {
+            return u16::from_le_bytes([b[i + 30 - 8], b[i + 31 - 8]]);
+        }
+        i += 8 + size + (size & 1);
+    }
+    panic!("no fmt chunk in {path}");
+}
+
 #[test]
 fn project_names_become_one_export_filename_component() {
     for name in ["../../outside", "/absolute/path", r"C:\\outside", ".."] {
