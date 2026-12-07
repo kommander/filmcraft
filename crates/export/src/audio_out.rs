@@ -45,6 +45,8 @@ pub(crate) struct AudioOut {
     next_in: i64,
     /// Next sample handed out.
     pub out: i64,
+    /// First sample of the range.
+    start: i64,
     /// End of the range (samples); input past it is silence.
     end: i64,
     pub loudness: Option<LoudnessReport>,
@@ -87,6 +89,7 @@ impl AudioOut {
             latency,
             next_in: start,
             out: start,
+            start,
             end,
             loudness: None,
             store: None,
@@ -288,6 +291,12 @@ impl AudioOut {
     /// Output samples still to come (per channel).
     pub fn remaining(&self) -> u64 {
         u64::try_from(self.end.saturating_sub(self.out)).unwrap_or(0)
+    }
+
+    /// Samples the range holds, per channel: the length the written audio must have, whatever an
+    /// encoder's priming and padding add around it.
+    pub fn total(&self) -> u64 {
+        u64::try_from(self.end.saturating_sub(self.start)).unwrap_or(0)
     }
 
     /// Everything still to come (to the end of the range).

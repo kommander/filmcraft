@@ -466,6 +466,12 @@ impl Exporter {
         let file = Out::create(&self.settings)?;
         let mut opts = WriterOptions::new(self.brand);
         opts.metadata = self.settings.metadata.udta();
+        // an encoded audio track is presented through an edit list, which must be able to name the
+        // exact sample the range ends on
+        if let (Some(a), Some(_)) = (&self.audio, &self.aenc) {
+            opts.movie_timescale = crate::aac_out::movie_timescale(a.sr, a.total());
+        }
+        let movie_ts = opts.movie_timescale;
         let mut mux = Mp4Writer::new(file, opts).map_err(|e| ExportError::Io(e.to_string()))?;
         let mut vcfg = TrackConfig::new(self.venc.sample_entry(), self.venc.timescale());
         vcfg.media_start = self.venc.media_start();
@@ -473,8 +479,7 @@ impl Exporter {
         self.at = match (&self.audio, &self.aenc) {
             (None, _) => None,
             (Some(a), Some(enc)) => {
-                let mut c = TrackConfig::new(enc.sample_entry(), a.sr);
-                c.media_start = Some(enc.priming() as i64);
+                let c = crate::aac_out::aac_track(enc.sample_entry(), a.sr, a.total(), enc.priming(), movie_ts);
                 Some(mux.add_track(c).map_err(|e| ExportError::Io(e.to_string()))?)
             }
             (Some(a), None) => {

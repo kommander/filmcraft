@@ -653,6 +653,42 @@ fn aac_audio_writes_m4a_and_adts() {
     }
 }
 
+/// An exported audio track is presented for exactly the range, whatever priming and padding an
+/// encoder adds around it. The AAC track was presented from the end of its priming to the end of
+/// the padding in the encoder's last access unit, so a 10.000 s sequence delivered 10.005 s of
+/// audio (480 256 samples against 480 000). WAV holds the samples themselves and was already
+/// exact; it is checked here so it stays that way.
+#[test]
+fn exported_audio_is_exactly_as_long_as_the_range() {
+    let (p, seq, m) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("audio-length");
+    // a range that is a whole number of milliseconds, and one that is not
+    for (name, dur) in [("round", Tick(TICKS_PER_SECOND)), ("odd", Tick::from_units(48_001, 48_000))] {
+        let range = Some(TimeRange::new(Tick::ZERO, dur));
+        let want = dur.to_units_floor(48_000);
+        // AAC on its own, and AAC beside the picture
+        for (fmt, ext) in [(Format::Aac, "m4a"), (Format::H264, "mp4")] {
+            let path = dir.path(&format!("{name}.{ext}"));
+            let mut s = ExportSettings { format: fmt, path: path.clone(), range, ..Default::default() };
+            s.audio.codec = AudioCodec::Aac;
+            export(&p, seq, &s, &m, &Progress::default()).unwrap();
+            let file = filmcraft_isobmff::open(std::fs::read(&path).unwrap()).unwrap();
+            let t = file.tracks.iter().find(|t| matches!(t.codec(), Some(filmcraft_isobmff::CodecConfig::Aac(_)))).expect("an AAC track");
+            // what a player plays: the edit list, in the track's own samples
+            let span: u64 = t.edits.iter().map(|e| e.segment_duration).sum();
+            let played = u128::from(span) * u128::from(t.timescale) / u128::from(file.timescale.max(1));
+            assert_eq!(played, u128::try_from(want).unwrap(), "{name}.{ext}: {played} samples presented, the range holds {want}");
+            assert!(t.edits[0].media_time > 0, "{name}.{ext}: the priming is skipped by the edit");
+            assert!(t.duration > u64::try_from(want).unwrap(), "{name}.{ext}: the media still carries the priming and the padding");
+        }
+        // WAV writes the samples and nothing else
+        let wav = dir.path(&format!("{name}.wav"));
+        let s = ExportSettings { format: Format::Wav, path: wav, range, ..Default::default() };
+        let r = export(&p, seq, &s, &m, &Progress::default()).unwrap();
+        assert_eq!(r.frames, u64::try_from(want).unwrap(), "{name}.wav");
+    }
+}
+
 fn write_and_check_m4a_aac(p: &Arc<Project>, seq: ItemId, sources: &SourceMap, path: &str, range: Option<TimeRange>) {
     let settings = ExportSettings { format: Format::Aac, path: path.to_owned(), range, ..Default::default() };
     assert!(!settings.has_video());

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use filmcraft_isobmff::{Brand, CodecConfig, Mp4Writer, TrackConfig, WriteSample, WriterOptions};
+use filmcraft_isobmff::{Brand, CodecConfig, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use filmcraft_project::{ItemId, Project};
 use filmcraft_render::SourceProvider;
 use filmcraft_time::TimeRange;
@@ -18,6 +18,26 @@ use crate::{AudioEncoder, ExportError, ExportSettings, Format, Out, Progress, Re
 /// Whether `path` asks for a raw ADTS stream rather than an MPEG-4 file.
 pub(crate) fn is_adts_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("aac"))
+}
+
+/// The movie timescale for a file whose audio must end on an exact sample: milliseconds, the
+/// timescale every MP4 here uses, unless the range's sample count is not a whole number of
+/// milliseconds, when the sample rate itself is used so an edit list can name the last sample.
+pub(crate) fn movie_timescale(sr: u32, samples: u64) -> u32 {
+    if sr > 0 && !samples.saturating_mul(1000).is_multiple_of(u64::from(sr)) { sr } else { 1000 }
+}
+
+/// The AAC track: exactly `samples` presented from the end of the encoder's priming, so neither the
+/// priming nor the padding the encoder put in its last access unit is played. Without the edit the
+/// track runs to the end of that padding, up to one access unit (1024 samples, 21 ms at 48 kHz)
+/// longer than the range. `roll_distance` puts every sample in a `roll` group, which Apple's
+/// decoders want before they take an AAC track's priming from the edit list at all.
+pub(crate) fn aac_track(entry: SampleEntry, sr: u32, samples: u64, priming: u32, movie_ts: u32) -> TrackConfig {
+    let mut c = TrackConfig::new(entry, sr);
+    let span = u128::from(samples) * u128::from(movie_ts) / u128::from(sr.max(1));
+    c.edits = vec![Edit { segment_duration: u64::try_from(span).unwrap_or(u64::MAX), media_time: i64::from(priming), media_rate: 0x1_0000 }];
+    c.roll_distance = Some(-1);
+    c
 }
 
 /// Where the encoded access units go.
@@ -108,10 +128,10 @@ pub(crate) fn export(
     } else {
         let mut opts = WriterOptions::new(Brand::Mp4);
         opts.metadata = settings.metadata.udta();
+        let movie_ts = movie_timescale(a.sr, frames);
+        opts.movie_timescale = movie_ts;
         let mut mux = Mp4Writer::new(Out::create(settings)?, opts).map_err(|e| ExportError::Io(e.to_string()))?;
-        let mut track = TrackConfig::new(entry, a.sr);
-        track.media_start = Some(i64::from(enc.priming()));
-        let track = mux.add_track(track).map_err(|e| ExportError::Io(e.to_string()))?;
+        let track = mux.add_track(aac_track(entry, a.sr, frames, enc.priming(), movie_ts)).map_err(|e| ExportError::Io(e.to_string()))?;
         Sink::Mp4 { mux, track, frame: enc.frame_size() }
     };
     while let Some(planar) = a.pull(a.out.saturating_add(chunk), sources) {
