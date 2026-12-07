@@ -300,6 +300,43 @@ fn auto_match_measures_a_mono_clip_as_one_channel() {
     assert!((picked - want).abs() <= 0.1, "mono pick {picked} LUFS, the file reads {want} LUFS");
 }
 
+/// Switching Ducking on renders: `ducking.enabled` alone has to duck the mix, without the panel's
+/// Generate Keyframes button. It was accepted and reported by `inspect` while the export was
+/// unchanged (the music read the same level under the voice as over the whole film).
+#[test]
+fn switching_ducking_on_ducks_the_mix() {
+    let dlg = speech(10.0, 0.4, |t| (2.0..4.0).contains(&t));
+    let music = tone(10.0, 220.0, 0.2);
+    let (mut s, c) = session_with(&[(dlg, 0.0), (music, 0.0)]);
+    s.execute("essentialSound.setType", json!({"clips": [c[0].0], "type": "dialogue"})).unwrap();
+    s.execute("essentialSound.setType", json!({"clips": [c[1].0], "type": "music"})).unwrap();
+    // The bed alone, under the voice against where the voice is silent. The voice is taken out of
+    // the mix only to measure (it has to be in it to be ducked against) and put back afterwards.
+    s.execute("timeline.select", json!({"clips": [c[0].0]})).unwrap();
+    let hear = |s: &mut Session| {
+        s.execute("clip.enable", json!({"clips": [c[0].0]})).unwrap();
+        let m = mix(s, 0, 10 * SR as usize, 48_000);
+        s.execute("clip.enable", json!({"clips": [c[0].0]})).unwrap();
+        let speaking = tone_amp(&m[0][secs(2.6, 3.6)], 220.0);
+        let open = tone_amp(&m[0][secs(5.5, 6.5)], 220.0);
+        db(speaking / open)
+    };
+    let before = hear(&mut s);
+    s.execute("essentialSound.set", json!({"clips": [c[1].0], "values": {"ducking.enabled": true, "ducking.reduceDb": -6.0, "ducking.fadeS": 0.3}})).unwrap();
+    let after = hear(&mut s);
+    println!("music under the voice: {before:.2} dB with ducking off, {after:.2} dB with -6 dB enabled");
+    assert!(before.abs() < 0.3, "nothing ducks the bed before the setting ({before} dB)");
+    assert!((after + 6.0).abs() < 0.5, "enabling -6 dB ducking must reduce the bed by 6 dB, measured {after} dB");
+    // changing the depth while it is on follows, and switching it off puts the level back
+    s.execute("essentialSound.set", json!({"clips": [c[1].0], "key": "ducking.reduceDb", "value": -15.0})).unwrap();
+    let deeper = hear(&mut s);
+    assert!((deeper + 15.0).abs() < 0.5, "-15 dB ducking measured {deeper} dB");
+    s.execute("essentialSound.set", json!({"clips": [c[1].0], "key": "ducking.enabled", "value": false})).unwrap();
+    let off = hear(&mut s);
+    assert!(off.abs() < 0.3, "switching ducking off leaves the bed flat again, measured {off} dB");
+    assert!(!item(&s, c[1]).effect("volume").and_then(|e| e.param("level")).is_some_and(|p| p.is_animated()));
+}
+
 #[test]
 fn ducking_generates_volume_keyframes_under_dialogue() {
     // dialogue in [2, 4] and [6, 7.5] s; music for 10 s
@@ -340,7 +377,9 @@ fn ducking_generates_volume_keyframes_under_dialogue() {
     let lvl = item(&s, c[1]).effects.iter().find(|e| e.effect == "volume").unwrap().params["level"].clone();
     assert_eq!(lvl.keyframes.len(), 8);
     assert!(lvl.keyframes.iter().all(|k| matches!(k.value.as_f64(), Some(v) if v == 0.0 || v == -6.0)));
-    // undo restores the previous keyframes
+    // undo restores the previous keyframes: one step for the explicit generate, one for the depth
+    // change, which re-plans the keyframes by itself while Ducking is on
+    s.execute("edit.undo", json!({})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
     let lvl = item(&s, c[1]).effects.iter().find(|e| e.effect == "volume").unwrap().params["level"].clone();
     assert!(lvl.keyframes.iter().any(|k| k.value.as_f64() == Some(-15.0)));

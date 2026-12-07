@@ -14,12 +14,17 @@
 //! | `essentialSound.applyPreset` / `savePreset` / `deletePreset` | built-in and user presets |
 //! | `essentialSound.autoMatch` | measure integrated loudness (BS.1770, mono clips as one channel) and set the match gain to the target |
 //! | `essentialSound.generateDucking` | Volume keyframes that duck Music / Ambience under the trigger types |
+//!
+//! Ducking is part of that reconciliation: switching `ducking.enabled` on, or changing a Ducking
+//! setting while it is on, re-plans the clip's Volume keyframes there and then, so the mix, playback
+//! and export render the reduction without the panel's Generate Keyframes button being pressed
+//! first. Switching it off releases the lane back to one static level.
 
 use serde_json::{Value, json};
 
 use filmcraft_audio_dsp::LoudnessMeter;
 use filmcraft_project::essential::{self as es, AudioType, EssentialSound, Preset, Section};
-use filmcraft_project::{ClipId, ParamValue, Project, TrackItem};
+use filmcraft_project::{ClipId, ParamValue, Project, Sequence, TrackItem};
 use filmcraft_render::SourceProvider;
 use filmcraft_time::Tick;
 
@@ -63,9 +68,13 @@ fn update(
     }
     let seq_id = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
     let ph = s.playhead();
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
     let body = |p: &mut Project, _: &mut crate::EditorState| -> Result<usize> {
         let seq = p.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
         let mut n = 0;
+        // Ducking renders as Volume keyframes, so the clips whose Ducking the change switched on
+        // (or left on with other settings) are re-planned, and those it switched off are released.
+        let (mut duck, mut undo_duck): (Vec<ClipId>, Vec<ClipId>) = (Vec::new(), Vec::new());
         for it in seq.audio_tracks.iter_mut().flat_map(|t| t.items.iter_mut()).filter(|i| clips.contains(&i.id)) {
             let old = it.essential.clone();
             let mut next = old.clone();
@@ -75,7 +84,20 @@ fn update(
                 let mt = mt_of(it, ph);
                 es::apply(it, old.as_ref(), mt);
                 n += 1;
+                match (ducks(old.as_ref()), ducks(it.essential.as_ref())) {
+                    (_, true) => duck.push(it.id),
+                    (true, false) => undo_duck.push(it.id),
+                    (false, false) => {}
+                }
             }
+        }
+        let sr = seq.settings.sample_rate.max(1);
+        if !duck.is_empty() {
+            let plans = plan_ducking(seq, &duck, sr, &provider);
+            write_ducking(seq, &plans);
+        }
+        for c in undo_duck {
+            release_ducking(seq, c);
         }
         Ok(n)
     };
@@ -379,15 +401,36 @@ fn trigger_envelope(triggers: &[&TrackItem], a0: i64, a1: i64, sr: u32, sources:
         .collect()
 }
 
-fn generate_ducking(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "essentialSound.generateDucking";
-    let clips = targets(s, p);
-    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
-    let sr = seq.settings.sample_rate.max(1);
-    let provider = s.media.provider(s.project.clone(), s.services.clone());
+/// Whether these settings ask for ducking: the section is on and the clip's type has it.
+fn ducks(st: Option<&EssentialSound>) -> bool {
+    st.is_some_and(|e| e.ducking.enabled && e.kind.has(Section::Ducking))
+}
+
+/// One clip's ducking: the Volume level keyframes it needs (timeline time) and the level they duck
+/// from, with what was detected and what triggered it.
+struct DuckPlan {
+    clip: ClipId,
+    base: f64,
+    keyframes: Vec<(Tick, f64)>,
+    triggers: Vec<ClipId>,
+    regions: Vec<(f64, f64)>,
+}
+
+/// The level ducking ramps down from: the clip's static Volume level, or the loudest keyframe of a
+/// lane ducking already wrote.
+fn duck_base(it: &TrackItem) -> f64 {
+    match it.effect("volume").and_then(|e| e.param("level")) {
+        Some(p) if p.is_animated() => p.keyframes.iter().filter_map(|k| k.value.as_f64()).fold(f64::NEG_INFINITY, f64::max),
+        Some(p) => p.value.as_f64().unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
+/// Plan the Volume keyframes that duck each of `clips` under the clips of its trigger types.
+/// Clips whose audio type has no Ducking section are left out.
+fn plan_ducking(seq: &Sequence, clips: &[ClipId], sr: u32, sources: &dyn SourceProvider) -> Vec<DuckPlan> {
     let all: Vec<&TrackItem> = seq.audio_tracks.iter().flat_map(|t| t.items.iter()).collect();
-    let mut plans: Vec<(ClipId, Vec<(Tick, f64)>, f64)> = Vec::new();
-    let mut report = Vec::new();
+    let mut plans = Vec::new();
     for it in all.iter().copied().filter(|i| clips.contains(&i.id)) {
         let Some(st) = it.essential.as_ref().filter(|e| e.kind.has(Section::Ducking)) else { continue };
         let d = &st.ducking;
@@ -401,47 +444,75 @@ fn generate_ducking(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let (a0, a1) = (it.start.to_units_floor(sr as i64), it.end().to_units_floor(sr as i64));
-        let env = trigger_envelope(&triggers, a0, a1, sr, &provider);
+        let env = trigger_envelope(&triggers, a0, a1, sr, sources);
         let thr = filmcraft_audio_dsp::ducking::sensitivity_threshold_db(d.sensitivity as f32);
         let regions = filmcraft_audio_dsp::ducking::activity(&env, DUCK_HOP_S as f32, thr, DUCK_MIN_ON_S, DUCK_BRIDGE_S);
         let start_s = a0 as f64 / sr as f64;
         let end_s = a1 as f64 / sr as f64;
         let abs: Vec<(f64, f64)> = regions.iter().map(|(x, y)| (start_s + x, start_s + y)).collect();
-        let lvl = it.effect("volume").and_then(|e| e.param("level"));
-        let base = match lvl {
-            Some(p) if p.is_animated() => p.keyframes.iter().filter_map(|k| k.value.as_f64()).fold(f64::NEG_INFINITY, f64::max),
-            Some(p) => p.value.as_f64().unwrap_or(0.0),
-            None => 0.0,
-        };
+        let base = duck_base(it);
         let kfs = filmcraft_audio_dsp::ducking::duck_keyframes(&abs, start_s, end_s, base, d.reduce_db, d.fade_s);
-        let ticks: Vec<(Tick, f64)> = kfs.iter().map(|(t, v)| (Tick::from_seconds_f64(*t).clamp(it.start, it.end()), *v)).collect();
-        report.push(json!({
-            "clip": it.id.0,
-            "triggers": triggers.iter().map(|t| t.id.0).collect::<Vec<_>>(),
-            "regions": abs.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
-            "keyframes": ticks.iter().map(|(t, v)| json!({"time": t.0, "seconds": t.seconds(), "levelDb": v})).collect::<Vec<_>>(),
-        }));
-        plans.push((it.id, ticks, base));
+        let keyframes: Vec<(Tick, f64)> = kfs.iter().map(|(t, v)| (Tick::from_seconds_f64(*t).clamp(it.start, it.end()), *v)).collect();
+        plans.push(DuckPlan { clip: it.id, base, keyframes, triggers: triggers.iter().map(|t| t.id).collect(), regions: abs });
     }
+    plans
+}
+
+/// Write `plans` onto their clips' Volume level. Ducking owns that lane: the keyframes it wrote
+/// before are replaced rather than added to, so re-planning never stacks reductions.
+fn write_ducking(seq: &mut Sequence, plans: &[DuckPlan]) {
+    for plan in plans {
+        let Some((_, it)) = seq.find_item_mut(plan.clip) else { continue };
+        if let Some(e) = it.essential.as_mut() {
+            e.ducking.enabled = true;
+        }
+        let at: Vec<(Tick, f64)> = plan.keyframes.iter().map(|(t, v)| (mt_of(it, *t), *v)).collect();
+        let Some(par) = it.effect_mut("volume").and_then(|e| e.param_mut("level")) else { continue };
+        par.keyframes.clear();
+        par.value = ParamValue::Float(plan.base);
+        for (mt, v) in at {
+            par.put_keyframe(mt, ParamValue::Float(v));
+        }
+    }
+}
+
+/// Switching Ducking off releases the lane it owned: the Volume level goes back to the one static
+/// level the ramps ducked down from.
+fn release_ducking(seq: &mut Sequence, clip: ClipId) {
+    let Some((_, it)) = seq.find_item_mut(clip) else { return };
+    let base = duck_base(it);
+    let Some(par) = it.effect_mut("volume").and_then(|e| e.param_mut("level")) else { return };
+    if !par.keyframes.is_empty() {
+        par.keyframes.clear();
+        par.value = ParamValue::Float(if base.is_finite() { base } else { 0.0 });
+    }
+}
+
+fn generate_ducking(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "essentialSound.generateDucking";
+    let clips = targets(s, p);
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let sr = seq.settings.sample_rate.max(1);
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
+    let plans = plan_ducking(seq, &clips, sr, &provider);
     if plans.is_empty() {
         return Err(bad(cmd, "select Music or Ambience clips (ducking applies to those types)"));
     }
+    let report: Vec<Value> = plans
+        .iter()
+        .map(|plan| {
+            json!({
+                "clip": plan.clip.0,
+                "triggers": plan.triggers.iter().map(|t| t.0).collect::<Vec<_>>(),
+                "regions": plan.regions.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+                "keyframes": plan.keyframes.iter().map(|(t, v)| json!({"time": t.0, "seconds": t.seconds(), "levelDb": v})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let seq_id = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
     s.edit("Generate Ducking Keyframes", |pr, _| {
         let seq = pr.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
-        for (c, ticks, base) in &plans {
-            let Some((_, it)) = seq.find_item_mut(*c) else { continue };
-            if let Some(e) = it.essential.as_mut() {
-                e.ducking.enabled = true;
-            }
-            let at: Vec<(Tick, f64)> = ticks.iter().map(|(t, v)| (mt_of(it, *t), *v)).collect();
-            let Some(par) = it.effect_mut("volume").and_then(|e| e.param_mut("level")) else { continue };
-            par.keyframes.clear();
-            par.value = ParamValue::Float(*base);
-            for (mt, v) in at {
-                par.put_keyframe(mt, ParamValue::Float(v));
-            }
-        }
+        write_ducking(seq, &plans);
         Ok(())
     })?;
     Ok(json!({"clips": report}))
