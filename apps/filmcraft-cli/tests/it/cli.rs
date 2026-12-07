@@ -67,7 +67,12 @@ fn mcp_window_options() {
 
 #[test]
 fn version_after_global_options() {
-    let want = format!("filmcraft-cli {}\n", env!("CARGO_PKG_VERSION"));
+    // the crate's version, and a build's own `+suffix` after it when one was compiled in
+    let prefix = format!("filmcraft-cli {}", env!("CARGO_PKG_VERSION"));
+    let want = String::from_utf8_lossy(&cli(&["--version"]).stdout).to_string();
+    assert!(want.starts_with(&prefix) && want.ends_with('\n'), "{want:?} should start with {prefix:?}");
+    let suffix = want.trim_end().strip_prefix(&prefix).unwrap_or_default();
+    assert!(suffix.is_empty() || suffix.starts_with('+'), "a build's own version is the crate's with a +suffix, not {want:?}");
     for args in [&["--version"][..], &["-V"], &["version"], &["--demo", "--version"], &["--compact", "-V"], &["--demo", "version"]] {
         let o = cli(args);
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));

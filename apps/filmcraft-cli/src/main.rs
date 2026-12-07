@@ -155,6 +155,15 @@ async fn read_file(path: impl Into<std::path::PathBuf>) -> std::io::Result<Vec<u
 }
 
 /// `read_file` for UTF-8 text.
+/// What `--version` prints: the crate's version, with the build's own suffix when one was
+/// compiled in (`FILMCRAFT_BUILD_SUFFIX`, see `build.rs`), so a build from a fork is identifiable.
+fn version() -> String {
+    match option_env!("FILMCRAFT_BUILD_SUFFIX").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(suffix) => format!("{}+{suffix}", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 async fn read_text(path: impl Into<std::path::PathBuf>) -> std::io::Result<String> {
     let path = path.into();
     tokio::task::spawn_blocking(move || std::fs::read_to_string(path)).await.map_err(std::io::Error::other)?
@@ -374,7 +383,7 @@ async fn cli() {
     }
     // `--version` anywhere and `-V` as the subcommand, also after global options (`--demo --version`, #710).
     if a.wants_version() {
-        outln!("filmcraft-cli {}", env!("CARGO_PKG_VERSION"));
+        outln!("filmcraft-cli {}", version());
         return;
     }
     register_hardware_decoders();
@@ -382,7 +391,7 @@ async fn cli() {
     let Some(cmd) = a.pos(0) else { usage("missing subcommand") };
     match cmd {
         "help" | "-h" => out!("{HELP}"),
-        "version" => outln!("filmcraft-cli {}", env!("CARGO_PKG_VERSION")),
+        "version" => outln!("filmcraft-cli {}", version()),
         "probe" => cli_probe(&a).await,
         "bench-decode" => cli_bench_decode(&a).await,
         "commands" | "describe" => cli_commands(&a, cmd).await,
